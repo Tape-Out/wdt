@@ -19,6 +19,7 @@ label = cfg.get("label", "")
 knobs = cfg.get("knobs", {})
 width = int(knobs.get("width", 32))
 window = bool(knobs.get("window", True))
+lock_en = bool(knobs.get("lock", False))
 
 # 窗口开着：喂早等于故障。窗口关着：喂早只是提前重装，不该有任何动静。
 if window:
@@ -53,12 +54,18 @@ Bit#(32) feedKey = 32'hA5A5_5A5A;
 
 typedef enum { Setup, RunDown, FeedOk, AfterFeed, LetExpire, CheckFire,
                Recover, FeedEarly, CheckEarly, BadKey, RunLow, FeedBad,
-               CheckBadKey, Periodic, CheckPeriodic, Done }
+               CheckBadKey, Periodic, CheckPeriodic,
+               IdArch, IdCap, IdVer,
+               IrqPrep, IrqSet, IrqSetChk, IrqClr, IrqClrChk,
+               LockSet, LockSts1, LockWrBlocked, LockFeedOk,
+               UnlockSet, UnlockWrOk,
+               PermLockSet, PermUnlockTry, PermWrTry,
+               Done }
   Phase deriving (Bits, Eq);
 
 (* synthesize *)
 module mkWdt@L@Tb(Empty);
-  WdtIfc#(8, 32, @W@) w <- mkWdt(WdtCfg { window: @WIN@ });
+  WdtIfc#(8, 32, @W@) w <- mkWdt(WdtCfg { window: @WIN@, lock: @LOCK@ });
 
   Reg#(Phase)    ph  <- mkReg(Setup);
   Reg#(Bit#(8))  s   <- mkReg(0);
@@ -242,7 +249,153 @@ module mkWdt@L@Tb(Empty);
     end
     prev <= x.rdata;
     s    <= s + 1;
-    ph   <= (rose || over) ? Done : CheckPeriodic;
+    ph   <= (rose || over) ? IdArch : CheckPeriodic;
+  endrule
+
+  rule idArch (ph == IdArch);
+    let x <- w.regs.access(RegReq { addr: 8'hF4, write: False, wdata: 0, wstrb: 4'hF });
+    if (x.rdata != 32'h0600_0009) begin
+      $display("FAIL arch_id=%08h, want 06000009", x.rdata);
+      bad <= True;
+    end
+    ph <= IdCap;
+  endrule
+
+  rule idCap (ph == IdCap);
+    let x <- w.regs.access(RegReq { addr: 8'hF8, write: False, wdata: 0, wstrb: 4'hF });
+    Bit#(8) w8 = fromInteger(@W@);
+    Bit#(32) wantCap = { w8, 22'h0, 1'b@LOCKB@, 1'b@WINB@ };
+    if (x.rdata != wantCap) begin
+      $display("FAIL cap=%08h, want %08h", x.rdata, wantCap);
+      bad <= True;
+    end
+    ph <= IdVer;
+  endrule
+
+  rule idVer (ph == IdVer);
+    let x <- w.regs.access(RegReq { addr: 8'hFC, write: False, wdata: 0, wstrb: 4'hF });
+    if (x.rdata != 32'h0001_0000) begin
+      $display("FAIL version=%08h, want 00010000", x.rdata);
+      bad <= True;
+    end
+    ph <= IrqPrep;
+    s  <= 0;
+  endrule
+
+  rule irqPrep (ph == IrqPrep);
+    case (s)
+      0: wr(rCTRL, 0);
+      1: wr(rFEED, feedKey);
+      default: ph <= IrqSet;
+    endcase
+    if (s < 2) s <= s + 1; else s <= 0;
+  endrule
+
+  rule irqSet (ph == IrqSet);
+    wr(8'h1C, 32'h1);
+    ph <= IrqSetChk;
+  endrule
+
+  rule irqSetChk (ph == IrqSetChk);
+    if (!w.irq) begin
+      $display("FAIL irq_set did not assert irq");
+      bad <= True;
+    end
+    ph <= IrqClr;
+  endrule
+
+  rule irqClr (ph == IrqClr);
+    wr(8'h20, 32'h1);
+    ph <= IrqClrChk;
+  endrule
+
+  rule irqClrChk (ph == IrqClrChk);
+    if (w.irq) begin
+      $display("FAIL irq_clr did not deassert irq");
+      bad <= True;
+    end
+    ph <= @AFTERIRQ@;
+  endrule
+
+  rule lockSet (ph == LockSet);
+    let rsp <- w.regs.access(RegReq { addr: 8'h14, write: True, wdata: 32'h5744_544C, wstrb: 4'hF });
+    if (rsp.err) begin
+      $display("FAIL lockSet returned err");
+      bad <= True;
+    end
+    ph <= LockSts1;
+  endrule
+
+  rule lockSts1 (ph == LockSts1);
+    let rsp <- w.regs.access(RegReq { addr: 8'h18, write: False, wdata: 0, wstrb: 4'hF });
+    if (rsp.rdata[1:0] != 2'b01) begin
+      $display("FAIL lock_sts=%02b after lock, want 01", rsp.rdata[1:0]);
+      bad <= True;
+    end
+    ph <= LockWrBlocked;
+  endrule
+
+  rule lockWrBlocked (ph == LockWrBlocked);
+    let rsp <- w.regs.access(RegReq { addr: rCTRL, write: True, wdata: 1, wstrb: 4'hF });
+    if (!rsp.err) begin
+      $display("FAIL locked write to ctrl did not return err");
+      bad <= True;
+    end
+    ph <= LockFeedOk;
+  endrule
+
+  rule lockFeedOk (ph == LockFeedOk);
+    let rsp <- w.regs.access(RegReq { addr: rFEED, write: True, wdata: feedKey, wstrb: 4'hF });
+    if (rsp.err) begin
+      $display("FAIL feed was blocked while locked");
+      bad <= True;
+    end
+    ph <= UnlockSet;
+  endrule
+
+  rule unlockSet (ph == UnlockSet);
+    let rsp <- w.regs.access(RegReq { addr: 8'h14, write: True, wdata: 32'h5744_5455, wstrb: 4'hF });
+    if (rsp.err) begin
+      $display("FAIL unlockSet returned err");
+      bad <= True;
+    end
+    ph <= UnlockWrOk;
+  endrule
+
+  rule unlockWrOk (ph == UnlockWrOk);
+    let rsp <- w.regs.access(RegReq { addr: rCTRL, write: True, wdata: 0, wstrb: 4'hF });
+    if (rsp.err) begin
+      $display("FAIL unlocked write to ctrl returned err");
+      bad <= True;
+    end
+    ph <= PermLockSet;
+  endrule
+
+  rule permLockSet (ph == PermLockSet);
+    let rsp <- w.regs.access(RegReq { addr: 8'h14, write: True, wdata: 32'h5744_5450, wstrb: 4'hF });
+    if (rsp.err) begin
+      $display("FAIL permLockSet returned err");
+      bad <= True;
+    end
+    ph <= PermUnlockTry;
+  endrule
+
+  rule permUnlockTry (ph == PermUnlockTry);
+    let rsp <- w.regs.access(RegReq { addr: 8'h14, write: True, wdata: 32'h5744_5455, wstrb: 4'hF });
+    if (!rsp.err) begin
+      $display("FAIL unlock succeeded after perm lock");
+      bad <= True;
+    end
+    ph <= PermWrTry;
+  endrule
+
+  rule permWrTry (ph == PermWrTry);
+    let rsp <- w.regs.access(RegReq { addr: rCTRL, write: True, wdata: 1, wstrb: 4'hF });
+    if (!rsp.err) begin
+      $display("FAIL write succeeded after perm lock");
+      bad <= True;
+    end
+    ph <= Done;
   endrule
 
   rule fin (ph == Done);
@@ -258,6 +411,10 @@ endpackage
 txt = (TEMPLATE.replace("@L@", label)
                .replace("@W@", str(width))
                .replace("@WIN@", "True" if window else "False")
+               .replace("@LOCK@", "True" if lock_en else "False")
+               .replace("@WINB@", "1" if window else "0")
+               .replace("@LOCKB@", "1" if lock_en else "0")
+               .replace("@AFTERIRQ@", "LockSet" if lock_en else "Done")
                .replace("@EARLY@", early_check)
                .replace("@VERDICT@", verdict))
 (out / f"Wdt{label}Tb.bsv").write_text(txt, encoding="utf-8")
